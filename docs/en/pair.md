@@ -40,8 +40,16 @@ alternating so the two read positions stay at the same index.
   a pair, and neither is retained.
 - A record whose mate has not been seen yet goes into `pending`.
 
-Peak memory is therefore the number of records unmatched at the worst moment —
-the true desync plus the orphans — and not the file size. Measured on a
+Each ID has a queue. Occurrence i on one side matches occurrence i on
+the other, including across the spill boundary. Extra copies become orphans.
+This deterministic convention cannot resolve biological ambiguity. A warning
+is issued when duplicate IDs accumulate in a queue. No global ID table is
+kept. Check uniqueness separately when it matters. For each end, the input
+count must equal the pair count plus the orphan count.
+
+The budget estimates waiting records. Output batches, compression buffers,
+allocator overhead and partition writers also contribute to RSS. Historical
+waiting-record counts measured on a
 2,000-record pair where each side is missing about 1% of the other's reads:
 
 | input | peak records held |
@@ -87,13 +95,14 @@ problem — a hash-partitioned (Grace) join.
 Both remainders are written to `--partitions` files per side, chosen by
 `hash(read id) % k`. Two mates hash identically, so **a pair can never be
 split across partitions**, which means each partition joins on its own and
-only one has to be resident at a time. Peak memory becomes a function of `k`
-rather than of the input; partition files are deleted as the join consumes
-them, so peak disk is the whole spill only at the moment the join starts.
+only one needs to be resident at a time. Each R1 partition must fit the
+budget. An oversized partition fails with advice to increase the budget or
+partition count. Increasing the count cannot split a single repeated ID.
+The log reports the sum of compressed file sizes before joining.
 
 Records are spilled in a small framing of their own — a `u64` original index,
 then each of the four fields length-prefixed — rather than as FASTQ. The index
-has to survive the trip so orphans come back out in input order, and lengths
+preserves orphan order **within each partition**, and lengths
 are safer than delimiters when a header may contain anything, including tabs.
 
 Spill files are written through the same `BlockWriter` every command uses, so

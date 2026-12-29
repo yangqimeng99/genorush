@@ -2,13 +2,12 @@
 
 [中文说明](README.zh.md)
 
-A fast, natively multi-threaded, cross-platform command-line toolkit for
-bioinformatics data wrangling, written in Rust. Built in the spirit of
-[seqkit](https://github.com/shenwei356/seqkit): a single static binary,
-one command per task, no runtime dependencies.
+**A high-performance toolkit for reliable genomic data processing and basic analysis.**
 
-Status: early stage, actively growing. A few commands exist today; more are
-planned under new categories (`vcf`, `sv`, ...) as needs come up.
+GenoRush is a cross-platform Rust CLI inspired by
+[SeqKit](https://github.com/shenwei356/seqkit). Use one executable to inventory
+old sequencing runs, recover truncated reads, rebuild pairs, sample a dataset,
+rename sequences and check an assembly before reusing variants or annotations.
 
 ## Install
 
@@ -35,6 +34,8 @@ genorush <category> <action> [options]
 
 | Category | Action   | Does |
 |----------|----------|------|
+| `fastx` | [`validate`](docs/en/validate.md) | Check and summarize single-end, paired or interleaved FASTQ in one pass |
+| `check` | [`ref`](docs/en/ref.md) | Compare full VCF/BCF REF alleles to FASTA, counting failure types |
 | `fastx`  | `rename` | Rename sequence names in a FASTA file via a mapping table |
 | `gff`    | `rename` | Rename the seqid column in a GFF/GTF file via a mapping table |
 | `fastx`  | `sample` | Downsample FASTQ reads by proportion or exact count, single- or paired-end |
@@ -48,10 +49,25 @@ genorush <category> <action> [options]
 Every subcommand accepts a global `-j/--threads` flag (default: `1`; pass
 `0` to use all logical cores).
 
+### Revisit an old dataset
+
+```bash
+genorush fastx validate -i R1.fq.gz -I R2.fq.gz --format tsv
+genorush check contigs ref.fa calls.vcf.gz genes.gff3
+genorush check ref -r ref.fa -i calls.vcf.gz --format json
+```
+
+Start with read counts, lengths, total bases and GC/N counts. If validation
+stops early, the counts cover the complete prefix only. Use `fastx rescue` for
+a damaged stream or `fastx pair` for intact mates that lost synchronization.
+Keep originals and write new outputs. Validate the results before reuse.
+Both new reports support `--format text|tsv|json`. Check the exit status as
+well as the counts. See the [reproducible benchmark](benchmarks/README.md).
+
 ### Pipes
 
-**Output goes to stdout unless you name a file**, and every input accepts
-`-` for stdin, so commands compose with the rest of a pipeline:
+**Output goes to stdout unless you name a file**. Use `-` for stdin.
+`check contigs` requires filenames to select format readers.
 
 ```bash
 # no -o: sampled reads go straight to an aligner, no temporary file
@@ -109,8 +125,7 @@ Two consequences of there being exactly one stdin and one stdout:
   (to find the midpoint) and for `--layout auto` when the head of the file
   is inconclusive. A pipe can only be read once, so those combinations are
   refused with a message pointing at the single-pass layouts
-  (`--layout interleaved`, `--layout by-suffix`). Everything else, this
-  command included, is single-pass and pipes fine.
+  (`--layout interleaved`, `--layout by-suffix`).
 
 A downstream that stops reading (`... | head`) ends the run cleanly rather
 than reporting a broken-pipe failure. Gzip output aimed at a terminal is
@@ -130,6 +145,10 @@ Output is gzip-compressed automatically when the output path ends in
 `.gz`. See [`docs/en/rename.md`](docs/en/rename.md) for the full design
 writeup, including exactly how this compares to the Python script it
 replaces.
+
+For GFF3 with `##sequence-region` directives or embedded FASTA, add
+`--sync-regions` to `gff rename` to update those names as well.
+The default retains the original column-only behavior.
 
 ### `fastx sample`
 
@@ -248,8 +267,9 @@ coordinate past that point is wrong and nothing says so.
 
 The first file is the reference; the rest are checked against it. Unknown
 names and conflicting lengths fail; a different order is a remark until
-`--require-order`; contigs a file simply doesn't mention are normal. Only
-headers and indexes are read, so this is fast even on whole genomes. See
+`--require-order`; contigs a file simply doesn't mention are normal.
+The command scans BED, GFF/GTF, unindexed FASTA and VCF without contig
+declarations. Other inputs use headers or sequence dictionaries. See
 [`docs/en/contigs.md`](docs/en/contigs.md).
 
 ### `fastx pair`
@@ -265,13 +285,11 @@ Quality control breaks pairing silently: a read is dropped from one mate file
 and kept in the other, both files stay well-formed FASTQ, and everything
 downstream that pairs by position starts aligning reads to the wrong mates.
 
-Memory here is proportional to how far apart the files have drifted, not to
-their size — a record is written out and released the moment its mate turns
-up, so files that merely lost a few reads hold almost nothing. The comparable
-tools index one whole file instead: `seqkit pair` has been reported taking
-~380 GB of RAM on a 49 GB + 62 GB pair before dying. When the drift genuinely
-is large (a reordered file), the join finishes through disk partitions under
-`--max-memory` rather than growing without bound. See
+Waiting records are released as matches arrive. Repeated IDs pair in
+occurrence order, with excess copies counted as orphans. Use unique IDs
+when biological pairing matters. The `--max-memory` estimate covers waiting
+records. Buffers and other process memory are additional. A spill changes
+output order and may require more partitions. See
 [`docs/en/pair.md`](docs/en/pair.md).
 
 ### `fastx cat`

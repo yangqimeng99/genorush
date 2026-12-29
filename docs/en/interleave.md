@@ -70,7 +70,7 @@ above that cost 5 minutes and **3.05 GiB** of resident memory (8 bytes ×
 (4096) records and asks two questions:
 
 1. **Do adjacent records share a base id?** If every `(2i, 2i+1)` pair in
-   the probe does, the file looks interleaved.
+   the probe does and slash markers agree with R1/R2 positions, the file looks interleaved.
 2. **Does every record carry a `/1` or `/2` marker?** If so — and the file
    is not interleaved — each record can be routed by its own header, no
    matter how the file is ordered: `by-suffix`.

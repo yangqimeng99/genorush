@@ -61,7 +61,7 @@ else if (header ~ /\/2(\s|$)/) print ... >> r2
 问题：
 
 1. **相邻记录是否共享 base id？** 如果探测范围内每一对 `(2i, 2i+1)` 都共享，
-   这个文件看起来就是 interleaved。
+   且斜杠方向标记与 R1/R2 位置相符时，判断为 interleaved。
 2. **是否每条记录都带 `/1` 或 `/2` 标记？** 如果是——并且它不是 interleaved
    ——那么每条记录都能按自己的 header 分流，文件怎么排列都无所谓：`by-suffix`。
 

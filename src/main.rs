@@ -6,7 +6,7 @@ mod io_utils;
 
 use clap::{Parser, Subcommand};
 
-/// GenoRush - a fast, parallel, cross-platform CLI toolkit for bioinformatics data
+/// GenoRush - a high-performance toolkit for reliable genomic data processing and basic analysis
 #[derive(Parser, Debug)]
 #[command(name = "genorush", version, propagate_version = true)]
 struct Cli {

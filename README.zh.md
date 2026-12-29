@@ -2,12 +2,11 @@
 
 [English](README.md)
 
-一个用 Rust 写的、高性能、原生多线程、跨平台开箱即用的生物信息学命令行工具集。
-设计精神上参考 [seqkit](https://github.com/shenwei356/seqkit)：单个静态二进制
-文件，一个命令做一件事，无运行时依赖。
+**面向可靠基因组数据处理与简单分析的高性能工具集。**
 
-当前状态：早期阶段，持续开发中。目前有几个命令，未来会在新的类别下
-（`vcf`、`sv` 等）按实际需求陆续添加。
+GenoRush 用 Rust 编写，支持多线程和跨平台运行，设计参考
+[SeqKit](https://github.com/shenwei356/seqkit)。用一个程序就能盘点历年测序数据、
+恢复截断的读段、重新配对、抽样、统一序列命名，在复用变异和注释时核对参考基因组。
 
 ## 安装
 
@@ -34,6 +33,8 @@ genorush <类别> <动作> [选项]
 
 | 类别      | 动作       | 功能 |
 |-----------|------------|------|
+| `fastx` | [`validate`](docs/zh/validate.md) | 一遍扫描检查单端、双端或交错 FASTQ 并汇总统计量 |
+| `check` | [`ref`](docs/zh/ref.md) | 对照 FASTA 核查 VCF/BCF 的完整 REF 序列，按错误类型计数 |
 | `fastx`   | `rename`   | 通过映射表重命名 FASTA 文件里的序列名 |
 | `gff`     | `rename`   | 通过映射表重命名 GFF/GTF 文件的 seqid 列 |
 | `fastx`   | `sample`   | 按比例或精确条数对 FASTQ reads 下采样，支持单端/双端 |
@@ -46,10 +47,24 @@ genorush <类别> <动作> [选项]
 
 所有子命令都支持全局参数 `-j/--threads`（默认 `1`；传 `0` 表示使用全部逻辑核心）。
 
+### 整理历年数据
+
+```bash
+genorush fastx validate -i R1.fq.gz -I R2.fq.gz --format tsv
+genorush check contigs ref.fa calls.vcf.gz genes.gff3
+genorush check ref -r ref.fa -i calls.vcf.gz --format json
+```
+
+先盘点读段数、长度范围、碱基总量以及 GC 和 N 的数量。检查中途失败时，只统计前面
+已经通过的完整记录或读段对。遇到截断用 `fastx rescue` 恢复完整前缀，两端各自完好
+但顺序错乱时用 `fastx pair` 重新配对。保留原始数据，将结果另存，复查通过后再用于下游。
+两种新报告都支持 `--format text|tsv|json`。批处理中同时检查退出码和报告状态。
+参见[可复现的基准测试](benchmarks/README.md)。
+
 ### 管道
 
-**不指定输出文件时，结果直接写 stdout**；所有输入都接受 `-` 表示 stdin。
-于是可以直接嵌进现有流程：
+**不指定输出文件时，结果直接写 stdout**。可用 `-` 代表 stdin。
+`check contigs` 需要根据扩展名选择读取方式，只接受具名输入。
 
 ```bash
 # 不写 -o：抽样结果直接喂给比对软件，不落临时文件
@@ -99,7 +114,6 @@ BGZF **就是** gzip——任何能读 `.gz` 的工具都能读它——但它�
 - `fastx deinterleave` 在 `--layout concat`（要先找中点）以及 `--layout auto`
   头部探测不出结论时，需要把输入读两遍。管道只能读一遍，所以这些组合会被拒绝，
   并提示改用单遍的布局（`--layout interleaved`、`--layout by-suffix`）。
-  除此之外的所有场景（包括这个命令本身）都是单遍的，可以正常走管道。
 
 下游提前停止读取（`... | head`）会让本次运行正常结束，而不是报 broken pipe
 错误。压缩数据写向终端会被拒绝——默认输出到 stdout 意味着很容易忘记重定向，
@@ -112,6 +126,9 @@ BGZF **就是** gzip——任何能读 `.gz` 的工具都能读它——但它�
 genorush fastx rename genome.fa  -n name_map.tsv -o renamed.fa
 genorush gff   rename genes.gff  -n name_map.tsv -o renamed.gff.gz
 ```
+
+GFF3 含 `##sequence-region` 或内嵌 FASTA 时，给 `gff rename` 加上
+`--sync-regions` 可同步改名。默认兼容旧脚本，只改注释数据首列。
 
 gzip/bgzip 输入通过文件内容自动识别，不依赖扩展名。输出路径以 `.gz` 结尾时会
 自动 gzip 压缩。完整设计说明见 [`docs/zh/rename.md`](docs/zh/rename.md)，
@@ -222,8 +239,9 @@ genes.gff3    GFF          30  no
 错的，而没有任何东西会说。
 
 第一个文件是基准，其余与它比对。名字对不上和长度冲突会失败；顺序不同在
-`--require-order` 之前只是提示；文件没提到的 contig 属正常。只读头部和索引，
-所以在全基因组规模上也很快。详见 [`docs/zh/contigs.md`](docs/zh/contigs.md)。
+`--require-order` 之前只是提示。允许只覆盖部分 contig。BED、GFF/GTF、无索引
+FASTA 和缺少 contig 声明的 VCF 会扫描正文，其余使用头部或序列字典。
+详见 [`docs/zh/contigs.md`](docs/zh/contigs.md)。
 
 ### `fastx pair`
 
@@ -238,11 +256,9 @@ genorush fastx pair -i R1.fq.gz -I R2.fq.gz \
 两个文件都仍是合法的 FASTQ，而下游所有按位置配对的工具从此开始把 read 和
 错误的 mate 对在一起。
 
-这里的内存只与两个文件**失步的程度**成正比，而不是文件大小——一条记录的 mate
-一出现就立刻写出并释放，所以只是少了几条 read 的文件几乎不占内存。同类工具的
-做法是把整个文件建索引：`seqkit pair` 在 49 GB + 62 GB 的一对文件上被报告吃掉
-约 380 GB 内存后崩溃。而当失步确实很大时（比如文件被重排过），连接会在
-`--max-memory` 之内借助磁盘分区完成，而不是无上限地涨下去。
+找到 mate 后立即释放等待记录。重复 ID 按两端出现顺序一一配对，多余项算作孤儿。
+同名的真实来源可能有歧义，重要分析请先确认 ID 唯一性。`--max-memory` 是等待记录
+的估算预算，缓存等开销另计。落盘后输出顺序会改变，分区过大时需增加分区数。
 详见 [`docs/zh/pair.md`](docs/zh/pair.md)。
 
 ### `fastx cat`

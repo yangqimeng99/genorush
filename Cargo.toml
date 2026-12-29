@@ -1,9 +1,9 @@
 [package]
 name = "genorush"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Qimeng Yang"]
-description = "GenoRush: a fast, parallel, cross-platform CLI toolkit for bioinformatics data wrangling"
+description = "GenoRush: a high-performance toolkit for reliable genomic data processing and basic analysis"
 license = "MIT"
 
 [[bin]]

@@ -5,8 +5,37 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+This release includes all work since 0.4.0. The 0.5.0 repair milestone
+was folded into 0.6.0.
+
+### Fixed
+
+- Preserve every copy of a repeated read ID in both pairing strategies.
+  Match occurrences in order and reconcile both input counts with paired
+  and orphan records. Report compressed spill bytes.
+- Guard against input/output aliases before opening writers. Reject zero
+  batches and partition counts. Write valid gzip members for empty results.
+- Respect reversed slash markers during layout detection. Detect gzip even
+  when the two magic bytes arrive in separate pipe reads.
+- Check feature names alongside GFF declarations, stop at embedded FASTA
+  and treat local intervals as ranges. Reject duplicate or invalid size
+  entries and empty dictionaries. Scan VCF records if declarations are
+  missing. Use indexed name lookup while preserving order.
+
 ### Added
 
+- **`fastx validate`** checks single, paired and interleaved FASTQ, with
+  strict BGZF validation available on files and pipes. Reports read and pair
+  counts, total bases, length range, GC and N counts.
+- **`gff rename --sync-regions`** updates sequence-region directives and
+  embedded FASTA names along with feature sequence IDs.
+- **`check ref`** compares complete VCF or BCF REF sequences against FASTA,
+  with capped examples and separate error counts. Both new commands support
+  text, TSV and JSON summaries and fail on empty input.
+- A reproducible Linux benchmark covers both new commands, contig dictionary
+  comparison, pairing and spill behavior with independently verified output.
 - **`check contigs`**: compares the contigs several files describe, against
   the first of them. A BAM whose contigs are `1, 2, 3` and a VCF whose contigs
   are `chr1, chr2, chr3` are both valid files; tools that join them rarely
@@ -18,7 +47,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that file also used names the reference lacks.
 
   Reads FASTA/`.fai`, VCF, BCF, SAM, BAM, CRAM, GFF/GTF and BED, headers and
-  indexes only, so it is fast on whole genomes. Tested against fixtures
+  indexes where available, with scans for annotation and interval inputs,
+  unindexed FASTA and VCF lacking contig declarations. Tested against fixtures
   written by samtools and bcftools rather than by hand.
   See `docs/en/contigs.md` / `docs/zh/contigs.md`.
 - **`common::contigs`**, the format-reading layer this project has not had

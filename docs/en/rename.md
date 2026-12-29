@@ -24,10 +24,9 @@ the format. Here the format is encoded in the *category* (`fastx` vs `gff`)
 instead: two thin leaf commands (`fastx::rename`, `gff::rename`) each supply
 their own line-transform closure to one shared engine
 (`common::rename::run`). This is the template every future `<category>
-<action>` command in this project follows — see
-[`../en/architecture.md`](../en/architecture.md) if present, or just read
-`src/fastx/mod.rs` / `src/gff/mod.rs` for the pattern: a category module
-owns a `clap::Subcommand` enum and a `run()` dispatcher; each leaf command
+<action>` command in this project follows. See
+[`fastx`](../../src/fastx/mod.rs) and [`gff`](../../src/gff/mod.rs).
+A category module owns a `clap::Subcommand` enum and a `run()` dispatcher. Each leaf command
 lives in its own file and calls into `common::` for anything reusable.
 
 ## Behavioral contract (ported from the Python script, verified byte-for-byte)
@@ -57,6 +56,15 @@ Every line is trimmed with `.trim()` (both ends) before processing, mirroring
 Python's `line.strip()`. This means leading whitespace on a sequence line,
 or trailing `\r` from a CRLF file, is stripped on the way through — again,
 inherited behavior, not a new decision.
+
+### GFF3 region names
+
+Add `--sync-regions` to `gff rename` when a GFF3 also carries
+`##sequence-region` directives or embedded FASTA. The same map then
+updates the directive's sequence token and FASTA header ID. Descriptions,
+coordinates, attributes and sequence lines remain unchanged after trimming.
+The default keeps historical script compatibility. Compare the output with
+the renamed reference using [check contigs](contigs.md).
 
 ## Where this implementation deliberately diverges
 

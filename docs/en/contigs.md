@@ -51,12 +51,12 @@ so does the approach:
 |---|---|---|
 | `.fai`, `.chrom.sizes`, `.genome` | first two columns | directly |
 | FASTA | the sibling `.fai` if present, else a full pass | directly |
-| VCF | `##contig` header lines | `noodles-vcf` |
+| VCF | `##contig` header lines, or record names when absent | `noodles-vcf` |
 | BCF | the same, in the binary header | `noodles-bcf` |
 | SAM | `@SQ` records | `noodles-sam` |
 | BAM | the same, in the binary header | `noodles-bam` |
 | CRAM | the same, in the file header container | `noodles-cram` |
-| GFF/GTF | `##sequence-region` pragmas, else column 1 | directly |
+| GFF/GTF | `##sequence-region` pragmas and column 1, stopping at `##FASTA` | directly |
 | BED | column 1 | directly |
 
 The split is deliberate. VCF, BCF, SAM, BAM and CRAM headers are real parsing
@@ -81,6 +81,18 @@ Two details are easy to get wrong:
 FASTA prefers a sibling `.fai` when one exists. That is what an index is for,
 and it turns a full pass over a multi-gigabyte genome into reading a few
 kilobytes.
+
+## Legacy inputs
+
+Use named inputs. The extension selects the format. Files without any
+usable names fail, as do invalid lengths or duplicate names in size tables.
+GFF intervals can cover just part of a contig, so only names are compared.
+BED and GFF names are deduplicated in first-seen order. A hash index
+accelerates lookups without changing the order used for comparisons.
+
+VCF files with declarations use the header only. Without declarations, a
+warning announces a full scan for names. Rebuild stale FASTA indexes before
+comparing dictionaries. To check actual REF alleles use [check ref](ref.md).
 
 ## Validated behavior
 
