@@ -32,7 +32,7 @@ use crate::common::fastq::{
 };
 use crate::common::hash::{fnv1a, BuildIdHasher};
 use crate::io_utils::{
-    display, ensure_one_stdio_at_most, is_stdio, open_block_writer, BlockWriter, OutputOpts, STDIO,
+    check_paths, display, is_stdio, open_block_writer, BlockWriter, OutputOpts, STDIO,
 };
 
 #[derive(Args, Debug)]
@@ -77,10 +77,10 @@ pub fn run(args: CatArgs, opts: OutputOpts) -> Result<()> {
         .chain(args.r2.iter())
         .map(|p| p.as_path())
         .collect();
-    ensure_one_stdio_at_most(&inputs, "input")?;
+    ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
     let mut outputs: Vec<&Path> = vec![args.out1.as_path()];
     outputs.extend(args.out2.as_deref());
-    ensure_one_stdio_at_most(&outputs, "output")?;
+    check_paths(&inputs, &outputs)?;
     if args.r2.is_empty() {
         ensure!(
             args.out2.is_none(),

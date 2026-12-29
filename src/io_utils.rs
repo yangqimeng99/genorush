@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::num::NonZero;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
@@ -40,6 +40,88 @@ pub fn ensure_one_stdio_at_most(paths: &[&Path], role: &str) -> Result<()> {
             "{n} {role}s were given as `-`, but there is only one stdin/stdout to go around; \
              at most one {role} can use `-`, the rest must be files"
         );
+    }
+    Ok(())
+}
+
+/// Resolve existing targets and the parent of a new path before *any*
+/// writer truncates a file. Unix inode identity also covers hard links.
+struct Destination {
+    name: PathBuf,
+    #[cfg(unix)]
+    inode: Option<(u64, u64)>,
+}
+
+impl Destination {
+    fn resolve(path: &Path, output: bool) -> io::Result<Self> {
+        let name = match path.canonicalize() {
+            Ok(name) => name,
+            Err(e) if output && e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+                let Some(file) = path.file_name() else {
+                    return Err(e);
+                };
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                parent.canonicalize()?.join(file)
+            }
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            match path.metadata() {
+                Ok(m) => Some((m.dev(), m.ino())),
+                Err(e) if output && e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        };
+        Ok(Self {
+            name,
+            #[cfg(unix)]
+            inode,
+        })
+    }
+    fn matches(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.inode.is_some() && self.inode == other.inode {
+            return true;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.name.to_string_lossy().to_lowercase() == other.name.to_string_lossy().to_lowercase()
+        {
+            return true;
+        }
+        self.name == other.name
+    }
+}
+
+pub fn check_paths(inputs: &[&Path], outputs: &[&Path]) -> Result<()> {
+    ensure_one_stdio_at_most(inputs, "input")?;
+    ensure_one_stdio_at_most(outputs, "output")?;
+    let mut seen = Vec::new();
+    for &path in inputs {
+        if !is_stdio(path) {
+            let key = Destination::resolve(path, false)
+                .with_context(|| format!("failed to open input file: {}", path.display()))?;
+            seen.push((path, key));
+        }
+    }
+    for &path in outputs {
+        if is_stdio(path) {
+            continue;
+        }
+        let key = Destination::resolve(path, true)
+            .with_context(|| format!("failed to resolve output file: {}", path.display()))?;
+        if let Some((previous, _)) = seen.iter().find(|(_, p)| key.matches(p)) {
+            bail!(
+                "output {} conflicts with {}: paths refer to the same file",
+                path.display(),
+                previous.display()
+            );
+        }
+        seen.push((path, key));
     }
     Ok(())
 }
@@ -166,6 +248,7 @@ pub fn read_line_chunk(
 /// measurable next to the compression it wraps.
 pub enum BlockWriter {
     Gzip {
+        wrote_member: bool,
         sink: BufWriter<Box<dyn Write + Send>>,
         level: Compression,
     },
@@ -232,12 +315,21 @@ pub fn open_block_writer(path: &Path, opts: OutputOpts) -> Result<BlockWriter> {
         )))
     } else if is_gz {
         Ok(BlockWriter::Gzip {
+            wrote_member: false,
             sink,
             level: Compression::default(),
         })
     } else {
         Ok(BlockWriter::Plain(sink))
     }
+}
+
+/// Use the same compression and terminal safeguards for text reports and data.
+pub fn write_report(report: String, opts: OutputOpts) -> Result<()> {
+    let mut writer = open_block_writer(Path::new(STDIO), opts)?;
+    writer.write_blocks(vec![report.into_bytes()])?;
+    writer.flush()?;
+    Ok(())
 }
 
 impl BlockWriter {
@@ -247,7 +339,11 @@ impl BlockWriter {
     /// sub-split).
     pub fn write_blocks(&mut self, blocks: Vec<Vec<u8>>) -> Result<()> {
         match self {
-            BlockWriter::Gzip { sink, level } => {
+            BlockWriter::Gzip {
+                sink,
+                level,
+                wrote_member,
+            } => {
                 let level = *level;
                 let compressed: Vec<Vec<u8>> = blocks
                     .into_par_iter()
@@ -260,6 +356,7 @@ impl BlockWriter {
                     .collect::<Result<Vec<_>>>()?;
                 for member in compressed {
                     sink.write_all(&member)?;
+                    *wrote_member = true;
                 }
                 Ok(())
             }
@@ -291,7 +388,17 @@ impl BlockWriter {
     /// reads as truncated.
     pub fn flush(&mut self) -> io::Result<()> {
         match self {
-            BlockWriter::Gzip { sink, .. } => sink.flush(),
+            BlockWriter::Gzip {
+                sink,
+                level,
+                wrote_member,
+            } => {
+                if !*wrote_member {
+                    GzEncoder::new(&mut *sink, *level).finish()?;
+                    *wrote_member = true;
+                }
+                sink.flush()
+            }
             BlockWriter::Bgzf(writer) => match writer.take() {
                 Some(mut w) => {
                     let mut sink = w.finish()?;

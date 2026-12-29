@@ -30,9 +30,7 @@ use crate::common::fastq::{
     format_into_blocks as blocks_se, recv_pair_step, spawn_reader, FastqRecord, PairStep,
 };
 use crate::common::rng::{deterministic_f64, SplitMix64};
-use crate::io_utils::{
-    display, ensure_one_stdio_at_most, open_block_writer, BlockWriter, OutputOpts, STDIO,
-};
+use crate::io_utils::{check_paths, display, open_block_writer, BlockWriter, OutputOpts, STDIO};
 
 /// A pair of per-mate byte-block lists, aligned so index `i` in each holds
 /// the same read pairs.
@@ -150,10 +148,9 @@ pub fn run(args: SampleArgs, opts: OutputOpts) -> Result<()> {
     ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
     let mut inputs: Vec<&std::path::Path> = vec![args.in1.as_path()];
     inputs.extend(args.in2.as_deref());
-    ensure_one_stdio_at_most(&inputs, "input")?;
     let mut outputs: Vec<&std::path::Path> = vec![args.out1.as_path()];
     outputs.extend(args.out2.as_deref());
-    ensure_one_stdio_at_most(&outputs, "output")?;
+    check_paths(&inputs, &outputs)?;
     if args.in2.is_some() {
         ensure!(
             args.out2.is_some(),

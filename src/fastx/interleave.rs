@@ -27,7 +27,7 @@ use clap::Args;
 use crate::common::fastq::{
     format_into_blocks, recv_pair_step, spawn_reader, FastqRecord, PairStep,
 };
-use crate::io_utils::{display, ensure_one_stdio_at_most, open_block_writer, OutputOpts, STDIO};
+use crate::io_utils::{check_paths, display, open_block_writer, OutputOpts, STDIO};
 
 #[derive(Args, Debug)]
 pub struct InterleaveArgs {
@@ -59,7 +59,8 @@ pub struct InterleaveArgs {
 }
 
 pub fn run(args: InterleaveArgs, opts: OutputOpts) -> Result<()> {
-    ensure_one_stdio_at_most(&[&args.in1, &args.in2], "input")?;
+    anyhow::ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
+    check_paths(&[&args.in1, &args.in2], &[&args.output])?;
 
     let start = Instant::now();
     log::info!(

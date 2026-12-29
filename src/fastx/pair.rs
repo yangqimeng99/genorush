@@ -43,7 +43,7 @@
 //! `--max-memory` is a real possibility on heavily reordered input, and why
 //! it is handled by spilling to disk rather than by guessing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -54,8 +54,7 @@ use clap::Args;
 use crate::common::fastq::{format_into_blocks, spawn_reader, FastqRecord};
 use crate::common::hash::fnv1a;
 use crate::io_utils::{
-    display, ensure_one_stdio_at_most, is_stdio, open_block_writer, open_reader, BlockWriter,
-    OutputOpts, STDIO,
+    check_paths, display, is_stdio, open_block_writer, open_reader, BlockWriter, OutputOpts, STDIO,
 };
 
 #[derive(Args, Debug)]
@@ -190,30 +189,40 @@ impl ChunkedOut {
 /// went in.
 #[derive(Default)]
 struct Pending {
-    by_id: HashMap<String, (u64, FastqRecord)>,
+    by_id: HashMap<String, VecDeque<(u64, FastqRecord)>>,
+    records: usize,
+    warned: bool,
     bytes: usize,
 }
 
 impl Pending {
     fn insert(&mut self, id: String, index: u64, rec: FastqRecord) {
         self.bytes += footprint(&rec) + id.len();
-        if let Some((_, old)) = self.by_id.insert(id.clone(), (index, rec)) {
-            // A repeated id within one file: keep the first, since that is the
-            // one whose position the paired output is aligned to.
-            self.bytes -= footprint(&old) + id.len();
+        self.records += 1;
+        let queue = self
+            .by_id
+            .entry(id)
+            .or_insert_with(|| VecDeque::with_capacity(1));
+        if !queue.is_empty() && !self.warned {
+            log::warn!("repeated read ID in waiting records; matching occurrences in input order (ambiguous mates)");
+            self.warned = true;
         }
+        queue.push_back((index, rec));
     }
 
     fn take(&mut self, id: &str) -> Option<(u64, FastqRecord)> {
-        let hit = self.by_id.remove(id);
-        if let Some((_, rec)) = &hit {
-            self.bytes -= footprint(rec) + id.len();
+        let queue = self.by_id.get_mut(id)?;
+        let hit = queue.pop_front()?;
+        self.records -= 1;
+        self.bytes -= footprint(&hit.1) + id.len();
+        if queue.is_empty() {
+            self.by_id.remove(id);
         }
-        hit
+        Some(hit)
     }
 
     fn len(&self) -> usize {
-        self.by_id.len()
+        self.records
     }
 
     /// Everything still unmatched, back in input order.
@@ -225,8 +234,9 @@ impl Pending {
     }
 
     fn drain_with_index(&mut self) -> Vec<(u64, FastqRecord)> {
-        let mut left: Vec<(u64, FastqRecord)> = self.by_id.drain().map(|(_, v)| v).collect();
+        let mut left: Vec<(u64, FastqRecord)> = self.by_id.drain().flat_map(|(_, v)| v).collect();
         left.sort_by_key(|(index, _)| *index);
+        self.records = 0;
         self.bytes = 0;
         left
     }
@@ -241,13 +251,13 @@ struct Outputs {
 
 pub fn run(args: PairArgs, opts: OutputOpts) -> Result<()> {
     ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
+    ensure!(args.partitions > 0, "--partitions must be > 0");
     let budget = parse_size(&args.max_memory)?;
 
-    ensure_one_stdio_at_most(&[&args.in1, &args.in2], "input")?;
     let mut outs: Vec<&Path> = vec![args.out1.as_path(), args.out2.as_path()];
     outs.extend(args.unpaired1.as_deref());
     outs.extend(args.unpaired2.as_deref());
-    ensure_one_stdio_at_most(&outs, "output")?;
+    check_paths(&[&args.in1, &args.in2], &outs)?;
 
     let start = Instant::now();
     log::info!(
@@ -395,10 +405,19 @@ pub fn run(args: PairArgs, opts: OutputOpts) -> Result<()> {
             join.spilled_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
-    if n_orphan1 + n_orphan2 > 0 && args.unpaired1.is_none() && args.unpaired2.is_none() {
+    let dropped = if args.unpaired1.is_none() {
+        n_orphan1
+    } else {
+        0
+    } + if args.unpaired2.is_none() {
+        n_orphan2
+    } else {
+        0
+    };
+    if dropped > 0 {
         log::warn!(
             "{} records had no mate and were dropped; pass -u/-U to keep them",
-            n_orphan1 + n_orphan2
+            dropped
         );
     }
 
@@ -406,10 +425,19 @@ pub fn run(args: PairArgs, opts: OutputOpts) -> Result<()> {
     // matched by a write to the other in the same step -- but a mismatch here
     // would mean that invariant broke, so it is worth the comparison.
     ensure!(
-        outputs.r1.written == outputs.r2.written,
-        "internal error: paired outputs have different lengths ({} vs {})",
-        outputs.r1.written,
-        outputs.r2.written
+        outputs.r1.written == pairs
+            && outputs.r2.written == pairs
+            && n1 == pairs + n_orphan1
+            && n2 == pairs + n_orphan2
+            && outputs
+                .orphan1
+                .as_ref()
+                .is_none_or(|o| o.written == n_orphan1)
+            && outputs
+                .orphan2
+                .as_ref()
+                .is_none_or(|o| o.written == n_orphan2),
+        "internal error: record counts do not balance; discard incomplete outputs"
     );
     Ok(())
 }
@@ -453,12 +481,14 @@ impl TempDir {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let path = parent.join(format!("genorush-pair-{}-{}", std::process::id(), nanos));
-        std::fs::create_dir_all(&path).with_context(|| {
-            format!(
-                "could not create a spill directory at {} -- check --temp-dir",
-                path.display()
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .and_then(|_| std::fs::create_dir(&path))
+            .with_context(|| {
+                format!(
+                    "could not create a spill directory at {} -- check --temp-dir",
+                    path.display()
+                )
+            })?;
         Ok(Self { path })
     }
 }
@@ -488,11 +518,11 @@ fn encode_record(buf: &mut Vec<u8>, index: u64, rec: &FastqRecord) {
 
 fn decode_record(r: &mut dyn std::io::BufRead) -> Result<Option<(u64, FastqRecord)>> {
     let mut idx = [0u8; 8];
-    match r.read_exact(&mut idx) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e).context("failed reading a spilled record"),
+    if r.fill_buf()?.is_empty() {
+        return Ok(None);
     }
+    r.read_exact(&mut idx)
+        .context("truncated spill record index")?;
     let mut field = || -> Result<String> {
         let mut len = [0u8; 4];
         r.read_exact(&mut len).context("truncated spill file")?;
@@ -543,7 +573,7 @@ impl Partitions {
         let k = (fnv1a(rec.base_id().as_bytes()) % self.paths.len() as u64) as usize;
         encode_record(&mut self.buffers[k], index, rec);
         self.bytes +=
-            20 + (rec.header.len() + rec.seq.len() + rec.plus.len() + rec.qual.len()) as u64;
+            24 + (rec.header.len() + rec.seq.len() + rec.plus.len() + rec.qual.len()) as u64;
         if self.buffers[k].len() >= SPILL_FLUSH_BYTES {
             let block = std::mem::take(&mut self.buffers[k]);
             self.writers[k].write_blocks(vec![block])?;
@@ -699,29 +729,27 @@ fn spill_and_join(
         records_spilled,
     };
 
+    let mut held = Pending::default();
     for i in 0..k {
         // Side one's partition has to be resident to be joined against; side
         // two only streams past it.
-        let mut held: HashMap<String, (u64, FastqRecord)> = HashMap::new();
         {
-            let mut held_bytes = 0u64;
             let mut reader = open_reader(&paths1[i])?;
             while let Some((index, rec)) = decode_record(reader.as_mut())? {
-                held_bytes += footprint(&rec) as u64;
+                held.insert(rec.base_id().to_string(), index, rec);
                 ensure!(
-                    held_bytes <= budget,
+                    held.bytes as u64 <= budget,
                     "partition {i} of the spilled join does not fit in --max-memory \
                      ({:.1} GiB and counting). Raise --max-memory or --partitions.",
-                    held_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    held.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                 );
-                held.insert(rec.base_id().to_string(), (index, rec));
             }
         }
 
         {
             let mut reader = open_reader(&paths2[i])?;
             while let Some((_, rec)) = decode_record(reader.as_mut())? {
-                match held.remove(rec.base_id()) {
+                match held.take(rec.base_id()) {
                     Some((_, mate)) => {
                         outputs.r1.push(mate)?;
                         outputs.r2.push(rec)?;
@@ -737,8 +765,7 @@ fn spill_and_join(
             }
         }
 
-        let mut left: Vec<(u64, FastqRecord)> = held.into_values().collect();
-        left.sort_by_key(|(index, _)| *index);
+        let left = held.drain_with_index();
         stats.orphans1 += left.len() as u64;
         if let Some(o) = &mut outputs.orphan1 {
             for (_, rec) in left {
@@ -819,15 +846,18 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_id_within_one_file_keeps_the_first() {
+    fn a_repeated_id_queues_each_copy_in_order() {
         let mut p = Pending::default();
         p.insert("dup".into(), 0, rec("dup", 1));
         p.insert("dup".into(), 1, rec("dup", 1));
-        assert_eq!(p.len(), 1);
-        // The budget must not count the discarded copy, or it leaks upward.
+        assert_eq!(p.len(), 2);
         let mut single = Pending::default();
         single.insert("dup".into(), 0, rec("dup", 1));
+        assert_eq!(p.bytes, single.bytes * 2);
+        assert_eq!(p.take("dup").unwrap().0, 0);
         assert_eq!(p.bytes, single.bytes);
+        assert_eq!(p.take("dup").unwrap().0, 1);
+        assert_eq!(p.bytes, 0);
     }
 
     #[test]
@@ -853,6 +883,7 @@ mod tests {
 
     #[test]
     fn decoding_a_truncated_spill_file_is_an_error_not_a_silent_stop() {
+        assert!(decode_record(&mut std::io::Cursor::new([0; 7])).is_err());
         let mut buf = Vec::new();
         encode_record(&mut buf, 1, &rec("x", 1));
         buf.truncate(buf.len() - 3);

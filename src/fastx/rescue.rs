@@ -38,9 +38,7 @@ use clap::Args;
 use crate::common::fastq::{
     format_into_blocks, recv_pair_step, spawn_reader, FastqRecord, PairStep,
 };
-use crate::io_utils::{
-    display, ensure_one_stdio_at_most, open_block_writer, BlockWriter, OutputOpts, STDIO,
-};
+use crate::io_utils::{check_paths, display, open_block_writer, BlockWriter, OutputOpts, STDIO};
 
 #[derive(Args, Debug)]
 pub struct RescueArgs {
@@ -80,10 +78,10 @@ pub struct RescueArgs {
 pub fn run(args: RescueArgs, opts: OutputOpts) -> Result<()> {
     let mut inputs: Vec<&Path> = vec![args.in1.as_path()];
     inputs.extend(args.in2.as_deref());
-    ensure_one_stdio_at_most(&inputs, "input")?;
+    ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
     let mut outputs: Vec<&Path> = vec![args.out1.as_path()];
     outputs.extend(args.out2.as_deref());
-    ensure_one_stdio_at_most(&outputs, "output")?;
+    check_paths(&inputs, &outputs)?;
     if args.in2.is_some() {
         ensure!(
             args.out2.is_some(),

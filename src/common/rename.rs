@@ -12,8 +12,8 @@ use clap::Args;
 use rayon::prelude::*;
 
 use crate::io_utils::{
-    display, ensure_one_stdio_at_most, open_block_writer, open_reader, read_line_chunk,
-    BlockWriter, OutputOpts, STDIO,
+    check_paths, display, open_block_writer, open_reader, read_line_chunk, BlockWriter, OutputOpts,
+    STDIO,
 };
 
 #[derive(Args, Debug)]
@@ -124,7 +124,7 @@ pub fn run(
     opts: OutputOpts,
 ) -> Result<()> {
     ensure!(args.chunk_lines > 0, "--chunk-lines must be > 0");
-    ensure_one_stdio_at_most(&[&args.input, &args.name], "input")?;
+    check_paths(&[&args.input, &args.name], &[&args.output])?;
 
     let start = Instant::now();
     log::info!("loading name mapping from {}", display(&args.name));

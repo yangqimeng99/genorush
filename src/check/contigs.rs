@@ -12,14 +12,14 @@
 //! the usual remedy is Picard. This is the check on its own, ahead of time,
 //! reading headers rather than data.
 
-use std::collections::BTreeSet;
+use std::fmt::Write;
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::common::contigs::{read_contigs, ContigSet};
-use crate::io_utils::OutputOpts;
+use crate::io_utils::{write_report, OutputOpts};
 
 #[derive(Args, Debug)]
 pub struct ContigsArgs {
@@ -42,7 +42,7 @@ struct Finding {
     text: String,
 }
 
-pub fn run(args: ContigsArgs, _opts: OutputOpts) -> Result<()> {
+pub fn run(args: ContigsArgs, opts: OutputOpts) -> Result<()> {
     let sets: Vec<ContigSet> = args
         .files
         .iter()
@@ -50,7 +50,8 @@ pub fn run(args: ContigsArgs, _opts: OutputOpts) -> Result<()> {
         .collect::<Result<_>>()?;
 
     let (reference, others) = sets.split_first().expect("at least two files required");
-    print_summary(reference, others);
+    let mut report = String::new();
+    print_summary(&mut report, reference, others)?;
 
     let mut findings = Vec::new();
     for set in others {
@@ -58,14 +59,19 @@ pub fn run(args: ContigsArgs, _opts: OutputOpts) -> Result<()> {
     }
 
     if findings.is_empty() {
-        println!("\nAll files agree with {}.", reference.path.display());
-        return Ok(());
+        writeln!(
+            report,
+            "\nAll files agree with {} on comparable contig names and lengths.",
+            reference.path.display()
+        )?;
+        return write_report(report, opts);
     }
 
-    println!();
+    report.push('\n');
     for f in &findings {
-        println!("{}", f.text);
+        writeln!(report, "{}", f.text)?;
     }
+    write_report(report, opts)?;
 
     let fatal = findings.iter().filter(|f| f.fatal).count();
     if fatal > 0 {
@@ -77,7 +83,7 @@ pub fn run(args: ContigsArgs, _opts: OutputOpts) -> Result<()> {
     Ok(())
 }
 
-fn print_summary(reference: &ContigSet, others: &[ContigSet]) {
+fn print_summary(report: &mut String, reference: &ContigSet, others: &[ContigSet]) -> Result<()> {
     let width = std::iter::once(reference)
         .chain(others)
         .map(|s| s.path.display().to_string().len())
@@ -85,10 +91,11 @@ fn print_summary(reference: &ContigSet, others: &[ContigSet]) {
         .unwrap_or(10)
         .max(6);
 
-    println!(
+    writeln!(
+        report,
         "{:<width$}  {:<6}  {:>7}  lengths",
         "file", "kind", "contigs"
-    );
+    )?;
     for (i, set) in std::iter::once(reference).chain(others).enumerate() {
         let sized = set.contigs.iter().filter(|c| c.length.is_some()).count();
         let lengths = if set.contigs.is_empty() {
@@ -100,15 +107,17 @@ fn print_summary(reference: &ContigSet, others: &[ContigSet]) {
         } else {
             format!("{sized}/{}", set.contigs.len())
         };
-        println!(
+        writeln!(
+            report,
             "{:<width$}  {:<6}  {:>7}  {}{}",
             set.path.display().to_string(),
             set.kind.label(),
             set.contigs.len(),
             lengths,
             if i == 0 { "   (reference)" } else { "" }
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The most common reason a name is missing is a naming convention, not a
@@ -214,17 +223,14 @@ fn compare(reference: &ContigSet, other: &ContigSet, require_order: bool) -> Vec
     // partial file, it is the same naming problem seen from the other side,
     // and calling it normal would be actively misleading.
     let names_disagree = findings.iter().any(|f| f.fatal);
-    let missing: BTreeSet<&str> = reference
-        .names()
-        .filter(|n| other.get(n).is_none())
-        .collect();
-    if !missing.is_empty() && !names_disagree {
+    let missing = reference.names().filter(|n| other.get(n).is_none()).count();
+    if missing > 0 && !names_disagree {
         findings.push(Finding {
             fatal: false,
             text: format!(
                 "  {label}: does not mention {} of the reference's contigs (normal for a \
                  file that only covers part of the genome)",
-                missing.len()
+                missing
             ),
         });
     }

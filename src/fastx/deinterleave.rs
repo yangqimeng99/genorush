@@ -74,7 +74,7 @@ use clap::{Args, ValueEnum};
 use crate::common::fastq::{format_into_blocks, spawn_reader, FastqRecord, Mate};
 use crate::common::hash::fnv1a;
 use crate::io_utils::{
-    display, ensure_one_stdio_at_most, is_stdio, open_block_writer, BlockWriter, OutputOpts, STDIO,
+    check_paths, display, is_stdio, open_block_writer, BlockWriter, OutputOpts, STDIO,
 };
 
 /// How many records the `auto` probe reads before deciding. Large enough
@@ -220,11 +220,11 @@ fn probe_head(src: &mut Records, k: usize) -> Result<HeadProbe> {
 
     let records = buf.len();
     let all_have_marker = buf.iter().all(|r| r.mate_suffix().is_some());
-    let pairs_share_id = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .all(|pair| pair[0].base_id() == pair[1].base_id());
+    let pairs_share_id = buf.as_chunks::<2>().0.iter().all(|pair| {
+        pair[0].base_id() == pair[1].base_id()
+            && pair[0].mate_suffix() != Some(Mate::R2)
+            && pair[1].mate_suffix() != Some(Mate::R1)
+    });
 
     src.replay(buf);
     Ok(HeadProbe {
@@ -318,6 +318,8 @@ fn split_interleaved(
         }
         if check_ids {
             for (i, pair) in chunk.as_chunks::<2>().0.iter().enumerate() {
+                ensure!(pair[0].mate_suffix()!=Some(Mate::R2) && pair[1].mate_suffix()!=Some(Mate::R1),
+                  "mate markers contradict R1/R2 order at pair #{}. Try --layout by-suffix. Discard incomplete outputs.",total/2 + i as u64 + 1);
                 if pair[0].base_id() != pair[1].base_id() {
                     bail!(
                         "not an interleaved file: records #{} and #{} do not share a read id \
@@ -507,7 +509,7 @@ fn ensure_rereadable(input: &Path, what: &str) -> Result<()> {
 
 pub fn run(args: DeinterleaveArgs, opts: OutputOpts) -> Result<()> {
     ensure!(args.chunk_records > 0, "--chunk-records must be > 0");
-    ensure_one_stdio_at_most(&[&args.out1, &args.out2], "output")?;
+    check_paths(&[&args.input], &[&args.out1, &args.out2])?;
 
     let start = Instant::now();
     let mut w1 = open_block_writer(&args.out1, opts)?;

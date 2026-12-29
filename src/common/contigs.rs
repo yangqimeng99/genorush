@@ -16,11 +16,12 @@
 //! `split('\t').next()` would be a cost without a benefit; when a command needs
 //! to *manipulate* GFF rather than glance at it, that is the time to add one.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 use crate::io_utils::open_reader;
 
@@ -67,11 +68,12 @@ pub struct ContigSet {
     pub path: PathBuf,
     pub kind: Kind,
     pub contigs: Vec<Contig>,
+    positions: HashMap<String, usize>,
 }
 
 impl ContigSet {
     pub fn get(&self, name: &str) -> Option<&Contig> {
-        self.contigs.iter().find(|c| c.name == name)
+        self.positions.get(name).map(|&i| &self.contigs[i])
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -130,6 +132,10 @@ pub fn detect_kind(path: &Path) -> Result<Kind> {
 }
 
 pub fn read_contigs(path: &Path) -> Result<ContigSet> {
+    ensure!(
+        path != Path::new("-"),
+        "check contigs needs named files to identify their formats; stdin is unsupported"
+    );
     let kind = detect_kind(path)?;
     let contigs = match kind {
         Kind::Sizes => read_sizes(path)?,
@@ -142,7 +148,28 @@ pub fn read_contigs(path: &Path) -> Result<ContigSet> {
         Kind::Gff => read_gff(path)?,
         Kind::Bed => read_bed(path)?,
     };
+    ensure!(
+        !contigs.is_empty(),
+        "{}: no contigs found, cannot verify compatibility",
+        path.display()
+    );
+    let mut positions = HashMap::with_capacity(contigs.len());
+    for (i, c) in contigs.iter().enumerate() {
+        ensure!(
+            !c.name.is_empty() && c.length != Some(0),
+            "{}: missing name or zero length for {:?}",
+            path.display(),
+            c.name
+        );
+        ensure!(
+            positions.insert(c.name.clone(), i).is_none(),
+            "{}: duplicate contig {:?}",
+            path.display(),
+            c.name
+        );
+    }
     Ok(ContigSet {
+        positions,
         path: path.to_path_buf(),
         kind,
         contigs,
@@ -164,7 +191,18 @@ fn read_sizes(path: &Path) -> Result<Vec<Contig>> {
         let name = fields
             .next()
             .with_context(|| format!("{}: line {} has no name", path.display(), i + 1))?;
-        let length = fields.next().and_then(|v| v.parse::<u64>().ok());
+        let length = Some(
+            fields
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .with_context(|| {
+                    format!(
+                        "{}: missing or invalid length at line {}",
+                        path.display(),
+                        i + 1
+                    )
+                })?,
+        );
         out.push(Contig {
             name: name.to_string(),
             length,
@@ -177,6 +215,7 @@ fn read_sizes(path: &Path) -> Result<Vec<Contig>> {
 /// it -- which is the whole point of an index, and turns a full pass over a
 /// multi-gigabyte genome into reading a few kilobytes.
 fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
+    File::open(path).with_context(|| format!("cannot open FASTA {}", path.display()))?;
     let fai = PathBuf::from(format!("{}.fai", path.display()));
     if fai.is_file() {
         log::info!("using the index beside {}", path.display());
@@ -198,7 +237,12 @@ fn read_fasta(path: &Path) -> Result<Vec<Contig>> {
                 name: header.split_whitespace().next().unwrap_or("").to_string(),
                 length: None,
             });
-        } else {
+        } else if !line.is_empty() {
+            ensure!(
+                !out.is_empty(),
+                "{}: sequence before first FASTA header",
+                path.display()
+            );
             length += line.len() as u64;
         }
     }
@@ -213,7 +257,23 @@ fn read_vcf(path: &Path) -> Result<Vec<Contig>> {
     let header = reader
         .read_header()
         .with_context(|| format!("failed reading the VCF header of {}", path.display()))?;
-    Ok(from_vcf_header(&header))
+    if !header.contigs().is_empty() {
+        return Ok(from_vcf_header(&header));
+    }
+    log::warn!(
+        "{}: no ##contig declarations, scanning VCF records for names only",
+        path.display()
+    );
+    let mut names = Names::default();
+    let mut record = noodles_vcf::Record::default();
+    while reader
+        .read_record(&mut record)
+        .with_context(|| format!("reading {}", path.display()))?
+        != 0
+    {
+        names.add(record.reference_sequence_name());
+    }
+    Ok(names.ordered)
 }
 
 fn from_vcf_header(header: &noodles_vcf::Header) -> Vec<Contig> {
@@ -282,72 +342,92 @@ fn read_cram(path: &Path) -> Result<Vec<Contig>> {
     Ok(from_sam_header(&header))
 }
 
-/// A GFF states its contigs properly only if it carries `##sequence-region`
-/// pragmas. Most do not, so the fallback is the first column of the data --
-/// which finds every contig the file actually refers to, which is the question
-/// being asked.
-fn read_gff(path: &Path) -> Result<Vec<Contig>> {
-    let reader = open_reader(path)?;
-    let mut out: Vec<Contig> = Vec::new();
-    let mut seen_pragma = false;
-    for line in reader.lines() {
-        let line = line.with_context(|| format!("failed reading {}", path.display()))?;
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("##sequence-region") {
-            let mut f = rest.split_whitespace();
-            if let Some(name) = f.next() {
-                let start = f.next().and_then(|v| v.parse::<u64>().ok());
-                let end = f.next().and_then(|v| v.parse::<u64>().ok());
-                if !seen_pragma {
-                    out.clear();
-                    seen_pragma = true;
-                }
-                out.push(Contig {
-                    name: name.to_string(),
-                    // The pragma gives a span, which is the length when it
-                    // starts at 1 -- and it always does in practice.
-                    length: match (start, end) {
-                        (Some(s), Some(e)) if e >= s => Some(e - s + 1),
-                        _ => None,
-                    },
-                });
-            }
-            continue;
-        }
-        if seen_pragma || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let name = line.split('\t').next().unwrap_or("");
-        if !name.is_empty() && !out.iter().any(|c| c.name == name) {
-            out.push(Contig {
-                name: name.to_string(),
+/// Preserve the order of first appearance while checking membership in O(1).
+#[derive(Default)]
+struct Names {
+    ordered: Vec<Contig>,
+    seen: HashSet<String>,
+}
+
+impl Names {
+    fn add(&mut self, name: &str) {
+        if !self.seen.contains(name) {
+            self.seen.insert(name.to_owned());
+            self.ordered.push(Contig {
+                name: name.to_owned(),
                 length: None,
             });
         }
     }
-    Ok(out)
+}
+
+/// A sequence-region bounds features, not necessarily the whole chromosome.
+/// Include names used by features even with an incomplete or stale declaration.
+fn read_gff(path: &Path) -> Result<Vec<Contig>> {
+    let mut declared = Names::default();
+    let mut observed = Names::default();
+    for (i, line) in open_reader(path)?.lines().enumerate() {
+        let line = line.with_context(|| format!("failed reading {}", path.display()))?;
+        let line = line.trim();
+        if line == "##FASTA" || line.starts_with('>') {
+            break;
+        }
+        if line.split_whitespace().next() == Some("##sequence-region") {
+            let mut fields = line.split_whitespace().skip(1);
+            let name = fields.next().unwrap_or("");
+            let mut coord = || {
+                fields
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let (start, end) = (coord(), coord());
+            ensure!(
+                !name.is_empty() && start > 0 && start <= end,
+                "{}: invalid sequence-region at line {}",
+                path.display(),
+                i + 1
+            );
+            ensure!(
+                !declared.seen.contains(name),
+                "{}: duplicate sequence-region {name}",
+                path.display()
+            );
+            declared.add(name);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            observed.add(line.split('\t').next().unwrap_or(""));
+        }
+    }
+    if declared.ordered.is_empty() {
+        return Ok(observed.ordered);
+    }
+    let n = declared.ordered.len();
+    for c in observed.ordered {
+        declared.add(&c.name);
+    }
+    if declared.ordered.len() > n {
+        log::warn!(
+            "{}: {} feature contig(s) absent from sequence-region directives; checking both",
+            path.display(),
+            declared.ordered.len() - n
+        );
+    }
+    Ok(declared.ordered)
 }
 
 fn read_bed(path: &Path) -> Result<Vec<Contig>> {
-    let reader = open_reader(path)?;
-    let mut out: Vec<Contig> = Vec::new();
-    for line in reader.lines() {
+    let mut names = Names::default();
+    for line in open_reader(path)?.lines() {
         let line = line.with_context(|| format!("failed reading {}", path.display()))?;
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
+            || line.starts_with("track ")
+            || line.starts_with("browser ")
         {
             continue;
         }
-        let name = line.split('\t').next().unwrap_or("");
-        if !name.is_empty() && !out.iter().any(|c| c.name == name) {
-            out.push(Contig {
-                name: name.to_string(),
-                length: None,
-            });
-        }
+        names.add(line.split('\t').next().unwrap_or(""));
     }
-    Ok(out)
+    Ok(names.ordered)
 }
