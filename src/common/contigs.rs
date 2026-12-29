@@ -265,14 +265,8 @@ fn read_vcf(path: &Path) -> Result<Vec<Contig>> {
         path.display()
     );
     let mut names = Names::default();
-    let mut record = noodles_vcf::Record::default();
-    while reader
-        .read_record(&mut record)
-        .with_context(|| format!("reading {}", path.display()))?
-        != 0
-    {
-        names.add(record.reference_sequence_name());
-    }
+    super::vcf::scan(reader.get_mut(), &header, |name, _, _| names.add(name))
+        .with_context(|| format!("reading {}", path.display()))?;
     Ok(names.ordered)
 }
 

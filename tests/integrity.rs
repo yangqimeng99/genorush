@@ -7,6 +7,29 @@ fn arg(p: &Path) -> &str {
 }
 
 #[test]
+fn synchronize_gff_regions_and_embedded_fasta_without_changing_comments() {
+    let dir = scratch("sync_regions");
+    let names = dir.join("map.tsv");
+    write(&names, b"chr1 1\nother ACGT\n");
+    let raw=b"##gff-version 3\n##sequence-region  1 1 4\n# 1\n1\tsrc\tgene\t1\t4\t.\t+\t.\tID=1\n##FASTA\n>1 description\nACGT\n";
+    let out = run_with_stdin(
+        &[
+            "gff",
+            "rename",
+            "-",
+            "-n",
+            arg(&names),
+            "--sync-regions",
+            "--chunk-lines",
+            "2",
+        ],
+        raw,
+    );
+    assert_ok(&out);
+    assert_eq!(out.stdout,b"##gff-version 3\n##sequence-region  chr1 1 4\n# 1\nchr1\tsrc\tgene\t1\t4\t.\t+\t.\tID=1\n##FASTA\n>chr1 description\nACGT\n");
+}
+
+#[test]
 fn resolve_every_output_before_opening_any() {
     let dir = scratch("aliases");
     let source = dir.join("source.fq");

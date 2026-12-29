@@ -5,6 +5,7 @@ pub mod pair;
 pub mod rename;
 pub mod rescue;
 pub mod sample;
+pub mod validate;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -20,6 +21,8 @@ pub struct FastxCli {
 
 #[derive(Subcommand, Debug)]
 enum FastxCommand {
+    /// Validate FASTQ and summarize reads, lengths and base counts in one pass
+    Validate(validate::ValidateArgs),
     /// Rename sequence names in a FASTA file via a mapping table
     ///
     /// -j/--threads: output volume is close to input volume here (a
@@ -74,6 +77,7 @@ enum FastxCommand {
 
 pub fn run(cli: FastxCli, opts: OutputOpts) -> Result<()> {
     match cli.command {
+        FastxCommand::Validate(args) => validate::run(args, opts),
         FastxCommand::Rename(args) => rename::run(args, opts),
         FastxCommand::Sample(args) => sample::run(args, opts),
         FastxCommand::Rescue(args) => rescue::run(args, opts),

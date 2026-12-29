@@ -95,6 +95,24 @@ impl FastqRecord {
             None
         }
     }
+
+    /// Strict direction checks are opt-in through validation. Both slash
+    /// markers and the second CASAVA field may supply evidence.
+    pub fn declared_mate(&self) -> Result<Option<Mate>> {
+        let field = self.header.split_ascii_whitespace().nth(1).unwrap_or("");
+        let first = has_mate_marker(&self.header, b'1')
+            || field.starts_with("1:N:")
+            || field.starts_with("1:Y:");
+        let second = has_mate_marker(&self.header, b'2')
+            || field.starts_with("2:N:")
+            || field.starts_with("2:Y:");
+        match (first, second) {
+            (true, true) => bail!("conflicting mate markers"),
+            (true, false) => Ok(Some(Mate::R1)),
+            (false, true) => Ok(Some(Mate::R2)),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Reads one 4-line FASTQ record. Returns `Ok(None)` at a clean EOF (nothing

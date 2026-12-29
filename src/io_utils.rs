@@ -148,44 +148,34 @@ pub struct OutputOpts {
     pub bgzf: bool,
 }
 
-/// Opens `path` for reading, transparently decompressing gzip/bgzip input,
-/// or reads stdin when `path` is `-`.
-///
-/// Detection is by magic bytes rather than file extension, so gzip data
-/// piped through a renamed file (or through a pipe, which has no name at
-/// all) still works. The two magic bytes are *peeked* via `BufRead::fill_buf`
-/// rather than read-and-rewound: a pipe cannot seek back, and peeking works
-/// the same on both kinds of input, so there is one code path instead of
-/// two. `MultiGzDecoder` is required (not `GzDecoder`) because
-/// bgzip-compressed references, and this tool's own `BlockWriter` output,
-/// are valid concatenated multi-member gzip streams.
-pub fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
-    let raw: Box<dyn Read + Send> = if is_stdio(path) {
-        // `Stdin`, not `StdinLock`: the lock guard is not `Send`, and these
-        // readers get moved onto their own thread by `spawn_reader`.
-        Box::new(io::stdin())
+pub fn open_raw(path: &Path) -> Result<Box<dyn Read + Send>> {
+    if is_stdio(path) {
+        Ok(Box::new(io::stdin()))
     } else {
-        Box::new(
-            File::open(path)
-                .with_context(|| format!("failed to open input file: {}", path.display()))?,
-        )
-    };
+        Ok(Box::new(File::open(path).with_context(|| {
+            format!("failed to open input file: {}", path.display())
+        })?))
+    }
+}
 
-    let mut buf = BufReader::with_capacity(IO_BUF, raw);
-    let is_gzip = {
-        let head = buf
-            .fill_buf()
-            .with_context(|| format!("failed to read from: {}", display(path)))?;
-        head.len() >= 2 && head[..2] == GZIP_MAGIC
-    };
-
-    if is_gzip {
+/// Read up to two bytes and replay them. A pipe can deliver the gzip magic
+/// one byte at a time, so a single fill_buf() cannot decide the format.
+pub fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    let mut raw = open_raw(path)?;
+    let mut head = Vec::with_capacity(2);
+    raw.by_ref()
+        .take(2)
+        .read_to_end(&mut head)
+        .with_context(|| format!("failed to read from: {}", display(path)))?;
+    let gzip = head == GZIP_MAGIC;
+    let stream = io::Cursor::new(head).chain(raw);
+    if gzip {
         Ok(Box::new(BufReader::with_capacity(
             IO_BUF,
-            MultiGzDecoder::new(buf),
+            MultiGzDecoder::new(stream),
         )))
     } else {
-        Ok(Box::new(buf))
+        Ok(Box::new(BufReader::with_capacity(IO_BUF, stream)))
     }
 }
 

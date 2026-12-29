@@ -399,10 +399,10 @@ pub fn run(args: PairArgs, opts: OutputOpts) -> Result<()> {
     );
     if let Some(join) = &spilled {
         log::info!(
-            "the on-disk join handled {} records ({:.1} GiB spilled); \
+            "the on-disk join handled {} records ({} compressed bytes spilled); \
              output for those follows partition order, not input order",
             join.records_spilled,
-            join.spilled_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            join.spilled_bytes
         );
     }
     let dropped = if args.unpaired1.is_none() {
@@ -547,13 +547,11 @@ struct Partitions {
     paths: Vec<PathBuf>,
     writers: Vec<BlockWriter>,
     buffers: Vec<Vec<u8>>,
-    bytes: u64,
+    flush_bytes: usize,
 }
 
-const SPILL_FLUSH_BYTES: usize = 4 * 1024 * 1024;
-
 impl Partitions {
-    fn create(dir: &Path, side: &str, k: usize) -> Result<Self> {
+    fn create(dir: &Path, side: &str, k: usize, budget: u64) -> Result<Self> {
         let mut paths = Vec::with_capacity(k);
         let mut writers = Vec::with_capacity(k);
         for i in 0..k {
@@ -565,16 +563,16 @@ impl Partitions {
             paths,
             writers,
             buffers: vec![Vec::new(); k],
-            bytes: 0,
+            // Divide the staging space across both sides. The lower bound
+            // avoids a separate gzip stream for every short read.
+            flush_bytes: (budget / 2 / k as u64).clamp(64 * 1024, 4 * 1024 * 1024) as usize,
         })
     }
 
     fn push(&mut self, index: u64, rec: &FastqRecord) -> Result<()> {
         let k = (fnv1a(rec.base_id().as_bytes()) % self.paths.len() as u64) as usize;
         encode_record(&mut self.buffers[k], index, rec);
-        self.bytes +=
-            24 + (rec.header.len() + rec.seq.len() + rec.plus.len() + rec.qual.len()) as u64;
-        if self.buffers[k].len() >= SPILL_FLUSH_BYTES {
+        if self.buffers[k].len() >= self.flush_bytes {
             let block = std::mem::take(&mut self.buffers[k]);
             self.writers[k].write_blocks(vec![block])?;
         }
@@ -682,8 +680,8 @@ fn spill_and_join(
         dir.path.display()
     );
 
-    let mut part1 = Partitions::create(&dir.path, "r1", k)?;
-    let mut part2 = Partitions::create(&dir.path, "r2", k)?;
+    let mut part1 = Partitions::create(&dir.path, "r1", k, budget)?;
+    let mut part2 = Partitions::create(&dir.path, "r2", k, budget)?;
     let mut records_spilled = 0u64;
 
     for (index, rec) in pending1.drain_with_index() {
@@ -694,6 +692,7 @@ fn spill_and_join(
         part2.push(index, &rec)?;
         records_spilled += 1;
     }
+    drop((pending1, pending2));
 
     while !(done1 && done2) {
         if !done1 {
@@ -717,9 +716,12 @@ fn spill_and_join(
             }
         }
     }
-    let spilled_bytes = part1.bytes + part2.bytes;
     let paths1 = part1.finish()?;
     let paths2 = part2.finish()?;
+    let mut spilled_bytes = 0;
+    for path in paths1.iter().chain(&paths2) {
+        spilled_bytes += path.metadata()?.len();
+    }
 
     let mut stats = JoinStats {
         pairs: 0,

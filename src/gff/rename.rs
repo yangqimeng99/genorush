@@ -10,6 +10,10 @@ use crate::io_utils::OutputOpts;
 pub struct RenameArgs {
     #[command(flatten)]
     common: RenameCommonArgs,
+
+    /// Also rename sequence-region directives and embedded FASTA headers.
+    #[arg(long)]
+    sync_regions: bool,
 }
 
 fn gff_line(line: &str, dict: &HashMap<String, String>, out: &mut Vec<u8>) {
@@ -34,5 +38,33 @@ fn gff_line(line: &str, dict: &HashMap<String, String>, out: &mut Vec<u8>) {
 }
 
 pub fn run(args: RenameArgs, opts: OutputOpts) -> Result<()> {
-    rename::run(&args.common, gff_line, opts)
+    rename::run(
+        &args.common,
+        |line, dict, out| {
+            if args.sync_regions {
+                let tail = line
+                    .strip_prefix("##sequence-region")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .or_else(|| line.strip_prefix('>'));
+                if let Some(rest) = tail {
+                    let rest = rest.trim_start();
+                    let name = rest.split_whitespace().next().unwrap_or("");
+                    if let Some(new) = dict.get(name) {
+                        let offset = line.len() - rest.len();
+                        out.extend_from_slice(&line.as_bytes()[..offset]);
+                        out.extend_from_slice(new.as_bytes());
+                        out.extend_from_slice(&rest.as_bytes()[name.len()..]);
+                        return;
+                    }
+                }
+                // Embedded sequence lines must not be treated as short features.
+                if !line.contains('\t') {
+                    out.extend_from_slice(line.as_bytes());
+                    return;
+                }
+            }
+            gff_line(line, dict, out)
+        },
+        opts,
+    )
 }

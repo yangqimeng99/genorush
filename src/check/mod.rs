@@ -1,4 +1,5 @@
 pub mod contigs;
+pub mod reference;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -14,6 +15,8 @@ pub struct CheckCli {
 
 #[derive(Subcommand, Debug)]
 enum CheckCommand {
+    /// Match VCF or BCF REF alleles against FASTA, including indel anchors
+    Ref(reference::RefArgs),
     /// Compare the contigs several files describe, against the first of them
     ///
     /// Reads only headers and indexes where it can, so this is fast even on
@@ -24,6 +27,7 @@ enum CheckCommand {
 
 pub fn run(cli: CheckCli, opts: OutputOpts) -> Result<()> {
     match cli.command {
+        CheckCommand::Ref(args) => reference::run(args, opts),
         CheckCommand::Contigs(args) => contigs::run(args, opts),
     }
 }
